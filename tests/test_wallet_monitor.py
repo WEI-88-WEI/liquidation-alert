@@ -1,6 +1,8 @@
 import copy
 import json
 import tempfile
+import threading
+import time
 import unittest
 from decimal import Decimal
 from pathlib import Path
@@ -347,13 +349,12 @@ class WalletMonitorTests(unittest.TestCase):
         self.monitor.run_cycle()
         self.assertEqual([event["trade_id"] for event in self.events()], [3])
 
-    def test_positions_cover_native_and_discovered_dexes_and_exclude_zero_size(self):
+    def test_positions_cover_fixed_markets_without_perp_dexs_discovery(self):
+        # 持仓查询应固定只请求主站原生 + xyz + io，不再调用 perpDexs 拉取全网市场。
         requests_seen = []
 
         def request(payload):
             requests_seen.append(payload)
-            if payload["type"] == "perpDexs":
-                return [None, {"name": "xyz"}, {"name": "io"}]
             self.assertEqual(payload["type"], "clearinghouseState")
             return {
                 "assetPositions": {
@@ -367,7 +368,27 @@ class WalletMonitorTests(unittest.TestCase):
             positions = type(self.monitor)._request_positions(self.monitor, ADDRESS)
         self.assertEqual({position["coin"] for position in positions}, {"BTC", "xyz:CL", "io:OAI"})
         self.assertEqual(next(position for position in positions if position["coin"] == "xyz:CL")["side"], "short")
-        self.assertEqual({payload.get("dex", "") for payload in requests_seen if payload["type"] == "clearinghouseState"}, {"", "xyz", "io"})
+        self.assertEqual(
+            [payload.get("dex", "") for payload in requests_seen],
+            ["", "xyz", "io"],
+        )
+
+    def test_unsupported_hip3_dex_fills_are_ignored(self):
+        # 成交监控只保留主站原生、xyz 与 io，忽略其余无关 HIP-3 市场（即使其字段异常也不应中断整批同步）。
+        timestamp = self.tick() - 1000
+        malformed_other_dex = {**fill(5, timestamp, coin="flx:SOL"), "px": "0"}
+        self.fills = [
+            fill(1, timestamp, coin="BTC"),
+            fill(2, timestamp, coin="xyz:CL"),
+            fill(3, timestamp, coin="io:OAI"),
+            fill(4, timestamp, coin="hyna:ETH"),
+            malformed_other_dex,
+        ]
+        self.monitor.run_cycle()
+        self.assertEqual(
+            {event["coin"] for event in self.events()},
+            {"BTC", "xyz:CL", "io:OAI"},
+        )
 
     def test_position_failure_preserves_cache_and_still_reports_new_fills(self):
         self.positions = [{"coin": "BTC", "side": "long", "size": "1"}]
@@ -584,13 +605,68 @@ class WalletMonitorTests(unittest.TestCase):
             self.monitor.run_cycle()   # 2 分钟后：A 还在 1 小时冷却里，B 的 60 秒已过
             self.assertEqual(dial.call_count, 3)
 
-        self.assertEqual(
-            [(record["market"], record["actions"]) for record in self.alert_records],
-            [("A", ["open"]), ("B", ["open"]), ("B", ["open"])],
-        )
+        recorded = [(record["market"], record["actions"]) for record in self.alert_records]
+        # 第一轮 A、B 并发执行，先后顺序不固定；第二轮只有 B 过了冷却再次拨号。
+        self.assertCountEqual(recorded[:2], [("A", ["open"]), ("B", ["open"])])
+        self.assertEqual(recorded[2:], [("B", ["open"])])
         marks = {(event["address"], event["trade_id"]): event["alert"]["status"] for event in self.events()}
         self.assertEqual(marks[(ADDRESS, 3)], "cooldown")
         self.assertEqual(marks[(OTHER_ADDRESS, 4)], "dialled")
+
+    def test_poll_interval_uses_configured_value_without_effective_interval_field(self):
+        # 启用多个地址时直接使用配置间隔，且接口不再返回多余的 effective_poll_interval_seconds 字段。
+        wallets = [
+            {"address": f"0x{index:040x}", "label": f"地址{index}", "enabled": True}
+            for index in range(1, 6)
+        ]
+        self.monitor.replace_config(self.config(wallets, interval=5))
+        snapshot = self.monitor.snapshot()
+        self.assertEqual(snapshot["poll_interval_seconds"], 5)
+        self.assertNotIn("effective_poll_interval_seconds", snapshot)
+        waited = []
+        with patch.object(self.monitor, "run_cycle"), patch.object(
+            self.monitor._wake,
+            "wait",
+            side_effect=lambda seconds: (waited.append(seconds), self.monitor._stop.set()),
+        ):
+            self.monitor._loop()
+        self.assertEqual(waited, [5])
+
+    def test_run_cycle_polls_multiple_wallets_concurrently_up_to_limit(self):
+        # 启用 4 个地址时应以 3 并发同步执行，且峰值并发不超过 WALLET_POLL_MAX_WORKERS。
+        wallets = [
+            {"address": f"0x{index:040x}", "label": f"地址{index}", "enabled": True}
+            for index in range(1, 5)
+        ]
+        self.monitor.replace_config(self.config(wallets, interval=5))
+        barrier = threading.Barrier(wm.WALLET_POLL_MAX_WORKERS, timeout=3)
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+        entered = 0
+
+        def slow_fills(address, start_ms, end_ms):
+            nonlocal active, peak, entered
+            with lock:
+                active += 1
+                peak = max(peak, active)
+                entered += 1
+                should_wait = entered <= wm.WALLET_POLL_MAX_WORKERS
+            try:
+                if should_wait:
+                    # 只有前 3 个真正同时进入时，Barrier 才会在超时前放行。
+                    barrier.wait()
+                else:
+                    time.sleep(0.02)
+                return []
+            finally:
+                with lock:
+                    active -= 1
+
+        self.fetch_fills.side_effect = slow_fills
+        self.monitor.run_cycle()
+        self.assertEqual(peak, wm.WALLET_POLL_MAX_WORKERS)
+        self.assertEqual(self.fetch_fills.call_count, 4)
 
 
 if __name__ == "__main__":

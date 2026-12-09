@@ -58,7 +58,6 @@
     .metric { padding: 15px 17px; background: rgba(13,27,23,.8); border: 1px solid var(--line); border-radius: 13px; }
     .metric span { display: block; margin-bottom: 7px; color: var(--muted); font-size: 12px; }
     .metric strong { font-size: 17px; }
-    .metric .hint { margin: 7px 0 0; font-size: 11px; }
     .panel { margin-top: 18px; border: 1px solid var(--line); border-radius: 16px; background: rgba(13,27,23,.8); padding: 20px; }
     .section-head { margin-bottom: 15px; flex-wrap: wrap; }
     .section-head .description { margin-top: 5px; }
@@ -146,7 +145,7 @@
       <div>
         <div class="eyebrow">HYPERLIQUID MONITOR</div>
         <h1>地址开平仓监控</h1>
-        <p class="description">关注地址的实际成交，开仓、平仓、加减仓和反手会生成通知卡片。查看原生合约与 HIP-3 市场的所有当前仓位。</p>
+        <p class="description">关注地址的实际成交，开仓、平仓、加减仓和反手会生成通知卡片。仅监控 HL 主站原生合约与 xyz、io 市场。</p>
         <nav aria-label="页面导航"><a href="/admin">价格监控配置</a><a href="/alert">电话告警记录</a><a href="/">服务状态</a></nav>
       </div>
       <div id="live" class="live" role="status">正在连接…</div>
@@ -162,7 +161,7 @@
     <div id="dashboardPanel" role="tabpanel" aria-labelledby="dashboardTab" tabindex="0">
       <section class="overview" aria-label="监控概览">
         <div class="metric"><span>已启用地址</span><strong id="metricWallets">—</strong></div>
-        <div class="metric"><span>成交检查间隔</span><strong id="metricPoll">—</strong><span id="effectivePollNote" class="hint"></span></div>
+        <div class="metric"><span>成交检查间隔</span><strong id="metricPoll">—</strong></div>
         <div class="metric"><span>当前仓位</span><strong id="metricPositions">—</strong></div>
         <div class="metric"><span>最近一轮（北京）</span><strong id="metricCycle">—</strong></div>
       </section>
@@ -188,7 +187,7 @@
     <div id="configPanel" role="tabpanel" aria-labelledby="configTab" tabindex="0" hidden>
       <section class="panel" aria-labelledby="configTitle">
         <div class="section-head">
-          <div><h2 id="configTitle">监控配置</h2><p class="description">添加公开钱包地址，保存后立即生效。首次启用只监控此后发生的成交。地址较多时会自动延长间隔，每轮完成后再次计时。每个地址可以单独设置「开单 / 关单电话告警」开关和冷却秒数，互不影响。</p></div>
+          <div><h2 id="configTitle">监控配置</h2><p class="description">添加公开钱包地址，保存后立即生效。首次启用只监控此后发生的成交。每轮完成后按设定的检查间隔再次计时。每个地址可以单独设置「开单 / 关单电话告警」开关和冷却秒数，互不影响。</p></div>
           <button id="addButton" class="btn" type="button" disabled>＋ 添加地址</button>
         </div>
         <form id="configForm">
@@ -453,7 +452,7 @@
       summary.append(identity);
       const content = element("div", null, "wallet-content");
       const contentHead = element("div", null, "wallet-content-head");
-      contentHead.append(element("span", "当前合约仓位 · HL 原生与 HIP-3", "muted"));
+      contentHead.append(element("span", "当前合约仓位 · HL 主站 / xyz / io", "muted"));
       const refresh = element("button", "立即刷新持仓", "btn wallet-refresh");
       refresh.type = "button";
       refresh.dataset.address = address;
@@ -523,7 +522,7 @@
           hint = `最近错误：${failure}${wallet.positions_updated_at ? "；展开查看上次成功获取的数据" : ""}`;
         } else if (!wallet.positions_updated_at && configured.enabled) {
           hint = "正在等待首次检查，也可展开后立即刷新持仓。";
-        } else if (wallet.positions_updated_at && Date.now() / 1000 - wallet.positions_updated_at > Math.max(Number(runtime.effective_poll_interval_seconds) || configuredInterval, 15) * 2) {
+        } else if (wallet.positions_updated_at && Date.now() / 1000 - wallet.positions_updated_at > Math.max(configuredInterval, 15) * 2) {
           hint = "持仓数据较旧，可展开后立即刷新。";
         }
         view.details.classList.toggle("error", Boolean(failure || hint.startsWith("持仓数据较旧")));
@@ -637,13 +636,11 @@
       const enabledCount = persisted.filter(wallet => wallet.enabled).length;
       byId("metricWallets").textContent = `${enabledCount} / ${persisted.length}`;
       byId("metricPoll").textContent = `${configuredInterval} 秒`;
-      const effectiveInterval = Number(runtime.effective_poll_interval_seconds) || configuredInterval;
-      byId("effectivePollNote").textContent = effectiveInterval > configuredInterval ? `实际至少 ${effectiveInterval} 秒（按地址数调整）` : "";
       const snapshots = Object.values(runtime.wallets || {});
       byId("metricPositions").textContent = snapshots.some(wallet => wallet.positions_updated_at) ? snapshots.reduce((sum, wallet) => sum + (wallet.positions?.length || 0), 0) : "—";
       byId("metricCycle").textContent = time(runtime.last_cycle_at, true);
       const live = byId("live");
-      const stale = runtime.running && runtime.last_cycle_at && Date.now() / 1000 - runtime.last_cycle_at > Math.max(effectiveInterval * 3, 60);
+      const stale = runtime.running && runtime.last_cycle_at && Date.now() / 1000 - runtime.last_cycle_at > Math.max(configuredInterval * 3, 60);
       live.className = `live${runtime.running ? stale ? " stale" : " running" : ""}`;
       live.textContent = runtime.running ? stale ? "运行中 · 检查耗时较长" : enabledCount ? "监控运行中" : "运行中 · 等待启用地址" : "监控线程未运行";
       notice("runtimeNotice", runtime.last_error ? `最近监控错误：${runtime.last_error}` : "", "warning");

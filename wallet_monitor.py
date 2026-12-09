@@ -14,12 +14,14 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from http.cookiejar import DefaultCookiePolicy
 from pathlib import Path
 from typing import Any, Callable
 
 import requests
+from requests.adapters import HTTPAdapter
 
-from config_store import ConfigValidationError
+from config_store import SUPPORTED_DEXES, ConfigValidationError
 
 
 logger = logging.getLogger("liquidation-alert.wallets")
@@ -35,6 +37,11 @@ ACTION_LABELS = {"open": "开仓", "close": "平仓", "reverse": "反手"}
 DEFAULT_ALERT_COOLDOWN_SECONDS = 600
 MIN_ALERT_COOLDOWN_SECONDS = 30
 MAX_ALERT_COOLDOWN_SECONDS = 86_400
+# 地址监控固定覆盖的市场："" 表示 HL 主站原生合约，其余与 config_store.SUPPORTED_DEXES 保持一致（xyz、io）。
+MONITORED_DEXES: tuple[str, ...] = ("", *SUPPORTED_DEXES.keys())
+MONITORED_DEXES_SET: frozenset[str] = frozenset(dex.lower() for dex in MONITORED_DEXES)
+# 地址轮询最大并发数：最多同时处理 3 个地址，避免单个地址网络抖动阻塞其余地址。
+WALLET_POLL_MAX_WORKERS = 3
 
 
 class ConfigConflictError(RuntimeError):
@@ -164,6 +171,10 @@ def fill_to_event(fill: dict[str, Any], wallet: dict[str, Any]) -> dict[str, Any
     coin = fill.get("coin")
     if not isinstance(coin, str) or not coin or coin.startswith("@") or "/" in coin:
         return None  # Spot trades have no perpetual position to open or close.
+    dex, symbol = coin.split(":", 1) if ":" in coin else ("", coin)
+    # 尽早过滤无关 HIP-3 市场，避免其他市场的异常字段影响当前监控批次。
+    if dex.lower() not in MONITORED_DEXES_SET:
+        return None
     # HL perpetual fills have these fields; unrelated/non-position fill kinds are ignored.
     if "startPosition" not in fill or fill.get("side") not in {"B", "A"}:
         return None
@@ -191,7 +202,6 @@ def fill_to_event(fill: dict[str, Any], wallet: dict[str, Any]) -> dict[str, Any
          fill.get("oid"), timestamp_ms, fill.get("side"), str(size), str(price), str(start)],
         separators=(",", ":"),
     )
-    dex, symbol = coin.split(":", 1) if ":" in coin else ("", coin)
     return {
         "id": hashlib.sha256(identity.encode("utf-8")).hexdigest(),
         "address": wallet["address"], "label": wallet["label"],
@@ -281,8 +291,7 @@ class WalletMonitor:
             self._checkpoints = {}
         self._wallets: dict[str, dict[str, Any]] = {}
         self._generations: dict[str, int] = {}
-        self._dexes: list[str] | None = None
-        self._dexes_updated_at = 0.0
+        self._http = self._build_http_session()
         now_ms = int(time.time() * 1000)
         initial_points_changed = False
         for wallet in self._config["wallets"]:
@@ -382,7 +391,6 @@ class WalletMonitor:
                 "running": self._running, "last_cycle_at": self._last_cycle_at,
                 "last_error": self._last_error,
                 "poll_interval_seconds": self._config["poll_interval_seconds"],
-                "effective_poll_interval_seconds": self._effective_interval(),
                 "wallets": copy.deepcopy(self._wallets),
                 "events": copy.deepcopy(self._events[:100]),
                 "config": copy.deepcopy(self._config_meta),
@@ -395,9 +403,20 @@ class WalletMonitor:
             events = self._events if address is None else [event for event in self._events if event["address"] == address]
             return copy.deepcopy(events[:max(1, min(limit, MAX_EVENTS))])
 
+    @staticmethod
+    def _build_http_session() -> requests.Session:
+        """创建线程安全的 HTTP 长连接会话，减少跨境链路重复 TLS 握手开销。"""
+        session = requests.Session()
+        # HL 公开 /info 接口不依赖 Cookie，禁用 Cookie 写入可保证多线程共享 Session 的安全性。
+        session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
+        adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        return session
+
     def _request(self, payload: dict[str, Any]) -> Any:
-        # 到 HL 的国际链路偶发抖动（实测 TLS 握手可到 3.6s），连接/读取时限各留余量。
-        response = requests.post(self.info_url, json=payload, timeout=(8, 20))
+        # 复用长连接池发起请求；到 HL 的国际链路偶发抖动，连接/读取时限各留余量。
+        response = self._http.post(self.info_url, json=payload, timeout=(8, 20))
         response.raise_for_status()
         return response.json()
 
@@ -421,29 +440,11 @@ class WalletMonitor:
             cursor = latest
         raise RuntimeError("成交历史超过接口分页范围（HL 仅保留最近 10000 条）；暂停后重新启用可从当前时刻监控")
 
-    def _discover_dexes(self) -> list[str]:
-        with self._lock:
-            if self._dexes is not None and time.time() - self._dexes_updated_at < 300:
-                return list(self._dexes)
-        payload = self._request({"type": "perpDexs"})
-        if not isinstance(payload, list):
-            raise RuntimeError("HL 市场列表返回格式无效")
-        names = [""]
-        for dex in payload:
-            if dex is None:
-                continue
-            if not isinstance(dex, dict) or not isinstance(dex.get("name"), str) or not dex["name"]:
-                raise RuntimeError("HL 市场列表包含无效市场")
-            if dex["name"] not in names:
-                names.append(dex["name"])
-        with self._lock:
-            self._dexes = names
-            self._dexes_updated_at = time.time()
-        return names
-
     def _request_positions(self, address: str) -> list[dict[str, Any]]:
-        def fetch_dex(dex: str) -> list[dict[str, Any]]:
-            result = []
+        """仅查询主站原生与 xyz / io 市场的当前持仓，避免拉取全网无关 HIP-3 市场。"""
+        result: list[dict[str, Any]] = []
+        # 外层已按地址 3 并发执行，单地址内部顺序查 3 个市场即可，防止并发叠加压垮跨境连接。
+        for dex in MONITORED_DEXES:
             if self._stop.is_set():
                 raise RuntimeError("地址监控正在停止")
             payload = {"type": "clearinghouseState", "user": address}
@@ -474,11 +475,6 @@ class WalletMonitor:
                     "leverage": _number(leverage.get("value")),
                     "leverage_type": leverage.get("type"),
                 })
-            return result
-        result = []
-        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="wallet-positions") as pool:
-            for positions in pool.map(fetch_dex, self._discover_dexes()):
-                result.extend(positions)
         return sorted(result, key=lambda position: position["coin"])
 
     def _current(self, address: str, generation: int, require_enabled: bool = True) -> bool:
@@ -510,7 +506,7 @@ class WalletMonitor:
                 raise ConfigValidationError("地址配置已经变更，请刷新后重试")
             wallet = self._wallets[address]
             updated = wallet["positions_updated_at"]
-            stale = updated is None or time.time() - updated > self._effective_interval() * 2 or bool(wallet["positions_error"])
+            stale = updated is None or time.time() - updated > self._config["poll_interval_seconds"] * 2 or bool(wallet["positions_error"])
             return copy.deepcopy({
                 "address": address, "label": wallet["label"], "positions": wallet["positions"],
                 "updated_at": updated, "positions_updated_at": updated,
@@ -572,9 +568,12 @@ class WalletMonitor:
         except Exception:
             logger.exception("Failed to persist wallet alert record")
 
-    def _persist_state(self) -> None:
+    def _mark_alert_events(self, events: list[dict[str, Any]], status: str, at: float) -> None:
+        """在触发判断的成交事件上留下拨号痕迹，供页面追溯（锁内更新并持久化，保证并发安全）。"""
         try:
             with self._lock:
+                for event in events:
+                    event["alert"] = {"status": status, "at": at}
                 _atomic_write(
                     self.state_path,
                     {"version": 1, "checkpoints": self._checkpoints, "events": self._events},
@@ -583,12 +582,6 @@ class WalletMonitor:
             with self._lock:
                 self._last_error = f"保存电话告警标记失败：{exc}"
             logger.warning("Failed to persist phone-alert marks: %s", exc)
-
-    def _mark_alert_events(self, events: list[dict[str, Any]], status: str, at: float) -> None:
-        """在触发判断的成交事件上留下拨号痕迹，供页面追溯（随状态文件持久化）。"""
-        for event in events:
-            event["alert"] = {"status": status, "at": at}
-        self._persist_state()
 
     def _maybe_alert_open_close(
         self, wallet: dict[str, Any], generation: int, events: list[dict[str, Any]],
@@ -668,61 +661,81 @@ class WalletMonitor:
         logger.warning("[%s] Wallet open/close phone alert dialled: %s", address, record["detail"])
         return True
 
+    def _poll_single_wallet(self, wallet: dict[str, Any], generation: int) -> str | None:
+        """执行单个地址的一轮同步（成交 + 持仓），返回错误摘要或 None。"""
+        if self._stop.is_set():
+            return None
+        address = wallet["address"]
+        with self._lock:
+            if not self._current(address, generation):
+                return None
+            point = copy.deepcopy(self._checkpoints[address])
+        end_ms = int(time.time() * 1000)
+        start_ms = max(point["start_ms"], point["watermark_ms"] - OVERLAP_MS)
+        wallet_errors: list[str] = []
+        try:
+            fills = self._request_fills(address, start_ms, end_ms)
+            new_events = self._commit_fills(wallet, generation, fills, end_ms)
+            if new_events is None:
+                return None
+            if new_events:
+                # 在新成交落盘之后拨号：即使 webhook 失败，事件也不会丢。
+                self._maybe_alert_open_close(wallet, generation, new_events)
+        except Exception as exc:
+            wallet_errors.append(f"成交同步失败：{exc}")
+            logger.warning("[%s] Fill sync failed: %s", address, exc)
+        if self._stop.is_set():
+            return f"{wallet['label'] or address}: {'；'.join(wallet_errors)}" if wallet_errors else None
+        try:
+            positions = self._request_positions(address)
+            with self._lock:
+                if self._current(address, generation):
+                    self._wallets[address].update(
+                        positions=positions, positions_updated_at=time.time(), positions_error=None,
+                    )
+        except Exception as exc:
+            wallet_errors.append(f"持仓同步失败：{exc}")
+            with self._lock:
+                if self._current(address, generation):
+                    self._wallets[address]["positions_error"] = str(exc)
+            logger.warning("[%s] Position sync failed: %s", address, exc)
+        with self._lock:
+            if self._current(address, generation):
+                self._wallets[address]["last_error"] = "；".join(wallet_errors) or None
+        if wallet_errors:
+            return f"{wallet['label'] or address}: {'；'.join(wallet_errors)}"
+        return None
+
     def run_cycle(self) -> None:
         # On-demand refresh has its own snapshot; only one fill poll can advance cursors.
         with self._cycle_lock:
             with self._lock:
-                jobs = [(copy.deepcopy(wallet), self._generations[address]) for address, wallet in self._wallets.items() if wallet["enabled"]]
-            errors = []
-            for wallet, generation in jobs:
-                if self._stop.is_set():
-                    break
-                address = wallet["address"]
-                with self._lock:
-                    if not self._current(address, generation):
-                        continue
-                    point = copy.deepcopy(self._checkpoints[address])
-                end_ms = int(time.time() * 1000)
-                start_ms = max(point["start_ms"], point["watermark_ms"] - OVERLAP_MS)
-                wallet_errors = []
-                try:
-                    fills = self._request_fills(address, start_ms, end_ms)
-                    new_events = self._commit_fills(wallet, generation, fills, end_ms)
-                    if new_events is None:
-                        continue
-                    if new_events:
-                        # 在新成交落盘之后拨号：即使 webhook 失败，事件也不会丢。
-                        self._maybe_alert_open_close(wallet, generation, new_events)
-                except Exception as exc:
-                    wallet_errors.append(f"成交同步失败：{exc}")
-                    logger.warning("[%s] Fill sync failed: %s", address, exc)
-                if self._stop.is_set():
-                    break
-                try:
-                    positions = self._request_positions(address)
-                    with self._lock:
-                        if self._current(address, generation):
-                            self._wallets[address].update(positions=positions, positions_updated_at=time.time(), positions_error=None)
-                except Exception as exc:
-                    wallet_errors.append(f"持仓同步失败：{exc}")
-                    with self._lock:
-                        if self._current(address, generation):
-                            self._wallets[address]["positions_error"] = str(exc)
-                    logger.warning("[%s] Position sync failed: %s", address, exc)
-                with self._lock:
-                    if self._current(address, generation):
-                        self._wallets[address]["last_error"] = "；".join(wallet_errors) or None
-                if wallet_errors:
-                    errors.append(f"{wallet['label'] or address}: {'；'.join(wallet_errors)}")
+                jobs = [
+                    (copy.deepcopy(wallet), self._generations[address])
+                    for address, wallet in self._wallets.items()
+                    if wallet["enabled"]
+                ]
+            errors: list[str] = []
+            if len(jobs) == 1:
+                # 仅启用 1 个地址时直接同步执行，省去创建线程池的额外开销。
+                error = self._poll_single_wallet(*jobs[0])
+                if error:
+                    errors.append(error)
+            elif len(jobs) > 1:
+                workers = min(WALLET_POLL_MAX_WORKERS, len(jobs))
+                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="wallet-poll") as pool:
+                    futures = [pool.submit(self._poll_single_wallet, wallet, gen) for wallet, gen in jobs]
+                    for future in futures:
+                        try:
+                            error = future.result()
+                        except Exception as exc:
+                            logger.exception("Unexpected error while polling wallet")
+                            error = f"地址同步异常：{exc}"
+                        if error:
+                            errors.append(error)
             with self._lock:
                 self._last_cycle_at = time.time()
                 self._last_error = "；".join(errors) or None
-
-    def _effective_interval(self) -> int:
-        # Native + HIP-3 state requests and fills share HL's 1200 weight/minute/IP budget.
-        # Leave headroom for price monitoring as the watched address list grows.
-        enabled = sum(wallet["enabled"] for wallet in self._wallets.values())
-        return max(self._config["poll_interval_seconds"], enabled * 3)
 
     def _loop(self) -> None:
         with self._lock:
@@ -737,7 +750,7 @@ class WalletMonitor:
                         self._last_error = f"地址监控轮次失败：{exc}"
                     logger.exception("Wallet monitoring cycle failed")
                 with self._lock:
-                    interval = self._effective_interval()
+                    interval = self._config["poll_interval_seconds"]
                 if not self._stop.is_set():
                     self._wake.wait(interval)
         finally:
@@ -759,3 +772,4 @@ class WalletMonitor:
         thread = self._thread
         if thread and thread.is_alive():
             thread.join(timeout=5)
+        self._http.close()
