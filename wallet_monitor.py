@@ -31,9 +31,9 @@ MAX_WALLETS = 20
 MAX_EVENTS = 1000
 FILL_PAGE_SIZE = 2000
 OVERLAP_MS = 60_000
-# 只有"开单 / 关单"呼叫电话；加仓、减仓仍记录在事件流里，但不拨号。
-ALERT_ACTIONS = {"open", "close", "reverse"}
-ACTION_LABELS = {"open": "开仓", "close": "平仓", "reverse": "反手"}
+# 开仓 / 平仓 / 反手 / 减仓呼叫电话；加仓仍记录在事件流里，但不拨号。
+ALERT_ACTIONS = {"open", "close", "reverse", "reduce"}
+ACTION_LABELS = {"open": "开仓", "close": "平仓", "reverse": "反手", "reduce": "减仓"}
 DEFAULT_ALERT_COOLDOWN_SECONDS = 600
 MIN_ALERT_COOLDOWN_SECONDS = 30
 MAX_ALERT_COOLDOWN_SECONDS = 86_400
@@ -586,7 +586,7 @@ class WalletMonitor:
     def _maybe_alert_open_close(
         self, wallet: dict[str, Any], generation: int, events: list[dict[str, Any]],
     ) -> bool:
-        """开单 / 关单（含反手）时拨电话；每个地址用自己的开关和冷却窗口。"""
+        """开单 / 关单 / 反手 / 减仓时拨电话；每个地址用自己的开关和冷却窗口。"""
         interesting = [event for event in events if event["action"] in ALERT_ACTIONS]
         if not interesting:
             return False

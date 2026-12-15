@@ -513,7 +513,7 @@ class WalletMonitorTests(unittest.TestCase):
             [("open", "dialled"), ("close", "cooldown"), ("open", "dialled")],
         )
 
-    def test_increase_and_reduce_never_dial(self):
+    def test_increase_never_dials_but_reduce_dials(self):
         records = self.enable_alerts()
         with patch.object(wm.requests, "get", return_value=FakeResponse()) as dial:
             self.monitor.run_cycle()
@@ -524,11 +524,15 @@ class WalletMonitorTests(unittest.TestCase):
             ]
             self.monitor.run_cycle()
 
-        self.assertEqual(dial.call_count, 0)
-        self.assertEqual(records, [])
-        self.assertEqual({event["action"] for event in self.events()}, {"increase", "reduce"})
-        # 加仓/减仓本来就不在告警范围，卡片上不应该出现电话标记
-        self.assertTrue(all("alert" not in event for event in self.events()))
+        self.assertEqual(dial.call_count, 1)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["actions"], ["reduce"])
+        self.assertIn("减仓", records[0]["detail"])
+        by_action = {event["action"]: event for event in self.events()}
+        self.assertEqual(set(by_action), {"increase", "reduce"})
+        # 加仓不拨号、卡片上不应出现电话标记；减仓应拨号并留下标记
+        self.assertNotIn("alert", by_action["increase"])
+        self.assertEqual(by_action["reduce"]["alert"]["status"], "dialled")
 
     def test_phone_switch_off_never_dials(self):
         records = self.enable_alerts(phone_enabled=False)

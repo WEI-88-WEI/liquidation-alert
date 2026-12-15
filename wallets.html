@@ -179,7 +179,7 @@
       </section>
 
       <section class="panel" aria-labelledby="eventsTitle">
-        <div class="section-head"><div><h2 id="eventsTitle">开平仓通知</h2><p class="description">最新成交排在最前，最多展示 100 张卡片；页面每 5 秒同步一次，新增成交会在右下角提示。卡片右下角的电话标记说明这笔成交有没有拨号：绿色「已拨电话」= 触发了电话告警，黄色「冷却中未拨」= 该地址还在自己的冷却窗口里，红色「拨号失败 / 未配置电话链接」= 应拨未拨；加仓、减仓以及关闭了该地址电话告警时不拨号（后者标「电话告警已关闭」）。</p></div><span id="eventCount" class="muted">—</span></div>
+        <div class="section-head"><div><h2 id="eventsTitle">开平仓通知</h2><p class="description">最新成交排在最前，最多展示 100 张卡片；页面每 5 秒同步一次，新增成交会在右下角提示。卡片右下角的电话标记说明这笔成交有没有拨号：绿色「已拨电话」= 触发了电话告警，黄色「冷却中未拨」= 该地址还在自己的冷却窗口里，红色「拨号失败 / 未配置电话链接」= 应拨未拨；加仓以及关闭了该地址电话告警时不拨号（后者标「电话告警已关闭」）。</p></div><span id="eventCount" class="muted">—</span></div>
         <div id="events" class="events"><div class="empty">正在加载通知…</div></div>
       </section>
     </div>
@@ -187,7 +187,7 @@
     <div id="configPanel" role="tabpanel" aria-labelledby="configTab" tabindex="0" hidden>
       <section class="panel" aria-labelledby="configTitle">
         <div class="section-head">
-          <div><h2 id="configTitle">监控配置</h2><p class="description">添加公开钱包地址，保存后立即生效。首次启用只监控此后发生的成交。每轮完成后按设定的检查间隔再次计时。每个地址可以单独设置「开单 / 关单电话告警」开关和冷却秒数，互不影响。</p></div>
+          <div><h2 id="configTitle">监控配置</h2><p class="description">添加公开钱包地址，保存后立即生效。首次启用只监控此后发生的成交。每轮完成后按设定的检查间隔再次计时。每个地址可以单独设置「开仓 / 平仓 / 反手 / 减仓电话告警」开关和冷却秒数，互不影响。</p></div>
           <button id="addButton" class="btn" type="button" disabled>＋ 添加地址</button>
         </div>
         <form id="configForm">
